@@ -195,13 +195,20 @@ def main(
     # enable_llamaguard_content_safety: bool=False,
     max_padding_length: int=None, # the max padding length to be used with tokenizer padding the prompts.
     use_fast_kernels: bool = False, # Enable using SDPA from PyTroch Accelerated Transformers, make use Flash Attention and Xformer memory-efficient kernels
+    device: str = "cuda",
     **kwargs
 ):
+    """Use --device cpu or --device mps for single-process code generation without mesh evaluation."""
+    if device not in ("cuda", "mps", "cpu"):
+        raise ValueError("device must be cuda, mps or cpu")
+    code_only = device != "cuda"
+    if code_only and (visualization or quantization or int(os.environ.get("WORLD_SIZE", 1)) > 1):
+        raise ValueError("CPU/MPS generation requires a single process without visualization or quantization")
 
     # Set the seeds for reproducibility
     if is_xpu_available():
         torch.xpu.manual_seed(seed)
-    else:
+    elif not code_only:
         torch.cuda.manual_seed(seed)
     torch.manual_seed(seed)
 
@@ -231,7 +238,7 @@ def main(
             model_name,
             return_dict=True,
             load_in_8bit=quantization,
-            device_map='cuda:%d' % local_rank, #"auto",
+            device_map=device if code_only else f"cuda:{local_rank}",
             low_cpu_mem_usage=True,
             attn_implementation="sdpa" if use_fast_kernels else None,
         )
@@ -249,7 +256,9 @@ def main(
     shape_tokenizer_ckpt = torch.load(os.path.join(peft_model, 'shape_tokenizer.pt'), map_location='cpu', weights_only=False)
     shape_tokenizer_model.load_state_dict(shape_tokenizer_ckpt['model_state_dict'])
     if not only_test_dataloader:
-        if next(model.parameters()).is_cuda:
+        if code_only:
+            shape_tokenizer_model.to(device)
+        elif next(model.parameters()).is_cuda:
             shape_tokenizer_model.to('cuda:%d' % local_rank)
     shape_tokenizer_model.eval()
 
@@ -347,7 +356,9 @@ def main(
                 # np.savetxt('points.xyz', points)
                 for key in batch.keys():
                     if isinstance(batch[key], torch.Tensor):
-                        if is_xpu_available():
+                        if code_only:
+                            batch[key] = batch[key].to(device)
+                        elif is_xpu_available():
                             # batch = {k: v.to("xpu") for k, v in batch.items() if isinstance(v, torch.Tensor) else k: v}
                             batch[key] = batch[key].to("xpu")
                         else:
@@ -387,7 +398,7 @@ def main(
                     generation_result = shape_to_text(model, shape_tokenizer_model, tokenizer,
                         batch['points'], points_mask=batch.get('points_mask', None), 
                         gt_points=batch.get('gt_points', None), 
-                        eval_reconstruction_performance=True,
+                        eval_reconstruction_performance=not code_only,
                         max_new_tokens=max_new_tokens,
                         do_sample=do_sample,
                         top_p=top_p,
@@ -400,6 +411,9 @@ def main(
                         other_kwargs=kwargs)
                     
                     code_list.extend(generation_result['output_text_list'])
+
+                    if code_only:
+                        continue
 
                     bacth_num_samples = batch['points'].shape[0]
                     metric_dict['success'].update(generation_result['success'].detach().float(), types=batch.get('dataset_label', None))
@@ -443,32 +457,17 @@ def main(
                             batch_save_pcd(generation_result['points'], visualization_folder, 'pred', start_idx=start_idx, success=generation_result['success'])
                     
 
-        # prepare final evaluation metrics to print and report
-        report_values = {}
-        for key in metric_dict.keys():
-            report_values[key] = metric_dict[key].obtain_values(save_individual_values=False)
-
-        # Print evaluation metrics
-        print('rank %d point cloud reconstruction metrics are:' % rank, flush=True)
-        print(json.dumps(report_values, indent=4, sort_keys=False), flush=True)
-
-        # prepare final evaluation metrics to save a json file
-        report_values = {}
-        for key in metric_dict.keys():
-            report_values[key] = metric_dict[key].obtain_values(save_individual_values=True)
-
-        # save evalution metrics to a json file
-        if world_size > 1:
-            metric_save_file = os.path.join(folder, 'eval_metrics_rank_%d.json' % rank)
-        else:
-            metric_save_file = os.path.join(folder, 'eval_metrics.json')
         non_empty = len(dataloader) > 0
-        if non_empty:
-            print('rank %d saving point cloud reconstruction metrics to' % rank, metric_save_file, flush=True)
-            with open(metric_save_file, 'w') as out_file:
-                json.dump(report_values, out_file, indent=4, sort_keys=False)
-        else:
-            print('rank %d is empty, we do not save json file' % rank)
+        if not code_only:
+            report_values = {key: meter.obtain_values(save_individual_values=False)
+                             for key, meter in metric_dict.items()}
+            print('rank %d point cloud reconstruction metrics are:' % rank, flush=True)
+            print(json.dumps(report_values, indent=4, sort_keys=False), flush=True)
+            if non_empty:
+                metric_name = f'eval_metrics_rank_{rank}.json' if world_size > 1 else 'eval_metrics.json'
+                with open(os.path.join(folder, metric_name), 'w') as out_file:
+                    json.dump({key: meter.obtain_values(save_individual_values=True)
+                               for key, meter in metric_dict.items()}, out_file, indent=4, sort_keys=False)
 
         # save all generated code to a .py file
         if world_size > 1:
@@ -486,7 +485,7 @@ def main(
             print('rank %d ends second barrier' % rank)
 
         # merge code files and json files
-        non_empty_tensor = torch.zeros(world_size).to('cuda:%d' % local_rank)
+        non_empty_tensor = torch.zeros(world_size, device=device if code_only else f"cuda:{local_rank}")
         if non_empty:
             non_empty_tensor[rank] = 1
         if world_size > 1:
